@@ -1,0 +1,19 @@
+# Compiled binaries from `go build -o bin/...`
+bin/
+# A plain `go build` writes the binary next to the code instead; never commit it
+# (binaries embed local file paths, including the home folder).
+freshtestdb_pg/freshtestdb_pg
+
+# Private working notes: the plan, task list and audit reports
+freshtestdb_pg/tasks/
+
+# Private idea notes (contain workplace details)
+docs/ideas/
+
+# Local config may contain database passwords, so never commit it.
+# (The sample config in testdata/ uses throwaway Docker credentials and is committed.)
+freshtestdb.yaml
+!**/testdata/**/freshtestdb.yaml
+
+# macOS clutter
+.DS_Store
