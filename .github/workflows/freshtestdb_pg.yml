@@ -1,0 +1,175 @@
+name: freshtestdb_pg
+
+on:
+  pull_request:
+    paths: &tool-paths
+      - "freshtestdb_pg/**"
+      - "!freshtestdb_pg/**.md"                 # docs-only changes don't test or release
+      - ".github/workflows/freshtestdb_pg.yml"
+  push:
+    branches: [main]
+    paths: *tool-paths
+  workflow_dispatch:                            # "Run workflow" button, for minor/major releases
+    inputs:
+      bump:
+        description: Which part of the version to increase
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+# Least privilege: read-only unless a job asks for more.
+permissions:
+  contents: read
+
+# One pipeline per branch at a time. Pull request runs replace older ones;
+# release runs on main are never cancelled halfway.
+concurrency:
+  group: freshtestdb_pg-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: freshtestdb_pg
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: pg                 # throwaway: this container lives only for this job
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      FRESHTESTDB_TEST_SERVER: postgres://postgres:pg@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: freshtestdb_pg/go.mod     # same Go version as go.mod says
+          cache-dependency-path: freshtestdb_pg/go.sum
+      - name: Formatting (gofmt)
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: Vet
+        run: go vet ./...
+      - name: Tests (race detector, real Postgres 17)
+        run: go test -race -count=1 ./...
+      - name: Known vulnerabilities (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  tag:
+    name: Create version tag
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write                           # needed to push the tag; nothing else
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0                        # all history and tags, to find the latest version
+      - name: Work out the next version
+        id: next
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}   # pushes are always patch
+        run: |
+          latest=$(git tag --list 'freshtestdb_pg/v*' --sort=-v:refname | head -n1)
+          latest=${latest#freshtestdb_pg/v}
+          IFS=. read -r major minor patch <<< "${latest:-0.0.0}"
+          case "$BUMP" in
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            *)     patch=$((patch + 1)) ;;
+          esac
+          echo "version=v$major.$minor.$patch" >> "$GITHUB_OUTPUT"
+          echo "Next version: v$major.$minor.$patch (was v${latest:-none})"
+      - name: Create and push the tag
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "freshtestdb_pg/$VERSION" -m "freshtestdb_pg $VERSION"
+          git push origin "freshtestdb_pg/$VERSION"
+
+  staging:
+    name: Deploy to staging
+    needs: tag
+    runs-on: ubuntu-latest
+    environment: staging
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: pg
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+      SERVER: postgres://postgres:pg@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/freshtestdb_pg/${{ needs.tag.outputs.version }}   # build exactly the tagged code
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: freshtestdb_pg/go.mod
+          cache-dependency-path: freshtestdb_pg/go.sum
+      - name: Build release binaries (macOS and Linux)
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${target%/*}; arch=${target#*/}
+            # -trimpath keeps local file paths out of the binary; -X stamps the version in.
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=$VERSION" \
+              -o "dist/freshtestdb_pg_${VERSION}_${os}_${arch}" .
+          done
+          (cd dist && sha256sum * > checksums.txt)
+      - name: Smoke test the release binary
+        run: |
+          bin="$PWD/dist/freshtestdb_pg_${VERSION}_linux_amd64"
+          "$bin" version | grep -qx "freshtestdb_pg $VERSION"
+          mkdir -p /tmp/smoke/migrations
+          cp testdata/basic/migrations/*.sql /tmp/smoke/migrations/ && cp testdata/basic/seed.sql /tmp/smoke/
+          cd /tmp/smoke
+          "$bin" run --server "$SERVER" --migrations migrations --seed seed.sql -- \
+            sh -c 'psql "$DATABASE_URL" -Atc "select name from users" | grep -qx alice'
+      - name: Deploy (placeholder)
+        run: echo "Would deploy freshtestdb_pg $VERSION to STAGING here (no staging environment yet)."
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries
+          path: freshtestdb_pg/dist/
+
+  production:
+    name: Deploy to production
+    needs: [tag, staging]
+    runs-on: ubuntu-latest
+    environment: production                     # add yourself as a required reviewer to approve each release
+    permissions:
+      contents: write                           # needed to create the GitHub Release
+    defaults:
+      run:
+        working-directory: .                    # no checkout here, only the binaries from staging
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: binaries
+          path: dist
+      - name: Publish GitHub Release (the same binaries staging tested)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "freshtestdb_pg/$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "freshtestdb_pg $VERSION" --generate-notes
+      - name: Deploy (placeholder)
+        run: echo "Would deploy freshtestdb_pg $VERSION to PRODUCTION here (no production environment yet)."
