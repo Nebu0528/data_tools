@@ -103,6 +103,7 @@ my_project:
       schema: public
 ```
 ```bash
+export PGPASSWORD=pg    # the password in your server URL; the profile above reads it
 freshtestdb_pg run -- dbt build --target ci
 ```
 

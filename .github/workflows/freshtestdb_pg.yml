@@ -1,14 +1,15 @@
 name: freshtestdb_pg
 
 on:
+  # Every pull request is tested, docs-only ones too: Test is a required check on main,
+  # so it must always report, or docs-only pull requests could never merge.
   pull_request:
-    paths: &tool-paths
-      - "freshtestdb_pg/**"
-      - "!freshtestdb_pg/**.md"                 # docs-only changes don't test or release
-      - ".github/workflows/freshtestdb_pg.yml"
   push:
     branches: [main]
-    paths: *tool-paths
+    paths:
+      - "freshtestdb_pg/**"
+      - "!freshtestdb_pg/**.md"                 # docs-only changes never create a release
+      - ".github/workflows/freshtestdb_pg.yml"
   workflow_dispatch:                            # "Run workflow" button, for minor/major releases
     inputs:
       bump:
