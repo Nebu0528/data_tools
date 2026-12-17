@@ -1,4 +1,4 @@
-package main
+package e2e
 
 import (
 	"bytes"
@@ -6,14 +6,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/testutil"
 )
+
+// TestHelperProcess isn't a real test: it's the fake "user command" the tests run as a
+// child process (see testutil.HelperProcess). It does nothing in a normal test run.
+func TestHelperProcess(t *testing.T) { testutil.HelperProcess() }
 
 // TestEndToEnd drives the real binary the way a user would: a project folder with
 // migrations, a seed and a freshtestdb.yaml, and no flags at all.
 func TestEndToEnd(t *testing.T) {
-	server := testServer(t)
-	bin := buildBinary(t)
+	server := testutil.TestServer(t)
+	bin := testutil.BuildBinary(t)
 
 	// A project folder named "e2eapp", so the project name (and database names) are predictable.
 	dir := filepath.Join(t.TempDir(), "e2eapp")
@@ -21,7 +29,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range []string{"migrations/001_create_users.sql", "migrations/002_add_email.sql", "seed.sql"} {
-		copyFile(t, filepath.Join("testdata/basic", f), filepath.Join(dir, f))
+		testutil.CopyFile(t, testutil.Testdata("basic", f), filepath.Join(dir, f))
 	}
 	yaml := "server: " + server + "\nmigrations: ./migrations\nseed: ./seed.sql\n"
 	if err := os.WriteFile(filepath.Join(dir, "freshtestdb.yaml"), []byte(yaml), 0o644); err != nil {
@@ -66,7 +74,7 @@ func TestEndToEnd(t *testing.T) {
 	if code != 0 || !strings.Contains(errOut, "using template freshtestdb_e2eapp_tpl_") {
 		t.Errorf("second run: exit %d, stderr:\n%s", code, errOut)
 	}
-	assertNoCopiesLeft(t, server)
+	testutil.AssertNoCopiesLeft(t, server, "e2eapp")
 
 	// 3. clean --templates removes this project's template, and says so on stdout.
 	out, _, code = run([]string{"clean", "--templates"}, "0")
@@ -78,5 +86,72 @@ func TestEndToEnd(t *testing.T) {
 	out, _, _ = run([]string{"version"}, "0")
 	if !strings.HasPrefix(out, "freshtestdb_pg ") {
 		t.Errorf("version printed %q", out)
+	}
+}
+
+// TestRunCleansUpOnSignal starts `freshtestdb_pg run -- sleep 30`, waits until the copy exists,
+// then sends a signal the way a terminal (Ctrl-C) or CI (SIGTERM) would.
+func TestRunCleansUpOnSignal(t *testing.T) {
+	server := testutil.TestServer(t)
+	bin := testutil.BuildBinary(t)
+	cases := []struct {
+		name    string
+		sig     syscall.Signal
+		toGroup bool // true: send to the whole process group, like a terminal does on Ctrl-C
+		want    int
+	}{
+		{"ctrl-c in terminal", syscall.SIGINT, true, 130},
+		{"sigterm from CI", syscall.SIGTERM, false, 143},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := exec.Command(bin, "run", "--server", server, "--", "sleep", "30")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // its own group, like a terminal job
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitForCopy(t, server)
+
+			target := cmd.Process.Pid
+			if c.toGroup {
+				target = -target // a negative pid means "every process in this group"
+			}
+			syscall.Kill(target, c.sig)
+			cmd.Wait()
+
+			if got := cmd.ProcessState.ExitCode(); got != c.want {
+				t.Errorf("exit code = %d, want %d", got, c.want)
+			}
+			testutil.AssertNoCopiesLeft(t, server, testutil.ProjectOfCwd())
+		})
+	}
+}
+
+// waitForCopy polls until a copy database exists (the child is running), for up to 10 seconds.
+func waitForCopy(t *testing.T, server string) {
+	t.Helper()
+	for range 200 {
+		if testutil.CountCopies(t, server, testutil.ProjectOfCwd()) > 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("copy database never appeared")
+}
+
+// The password must never appear in anything we print: not in errors, not in -h.
+// This runs the real binary and checks everything it outputs. No database needed.
+func TestNoPasswordInOutput(t *testing.T) {
+	bin := testutil.BuildBinary(t)
+	// Port 1 refuses connections, so this fails fast at "connect to server".
+	out, _ := exec.Command(bin, "run", "--server", "postgres://u:s3cret@127.0.0.1:1/db", "--", "true").CombinedOutput()
+	help := exec.Command(bin, "run", "-h")
+	help.Env = append(os.Environ(), "FRESHTESTDB_SERVER=postgres://u:s3cret@127.0.0.1:1/db")
+	helpOut, _ := help.CombinedOutput()
+
+	for what, text := range map[string][]byte{"error output": out, "help output": helpOut} {
+		if strings.Contains(string(text), "s3cret") {
+			t.Errorf("%s contains the password:\n%s", what, text)
+		}
 	}
 }

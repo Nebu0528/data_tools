@@ -105,17 +105,18 @@ Benchmark:         FRESHTESTDB_TEST_SERVER=… go test -run '^$' -bench . ./...
 
 ## Project Structure
 ```
-main.go           → arguments, subcommands, exit codes
-config.go         → load and validate freshtestdb.yaml, env vars and flags; project-name sanitizing
-template.go       → hashing, advisory lock, build, rename, prune old templates
-run.go            → create copy, run child, forward signals, drop copy
-clean.go          → clean subcommand
-created.go        → "who made this database" notes used by clean
-*_test.go         → tests next to the code they test
-testdata/         → sample migrations and seed used by tests
-SPEC.md           → this file
+main.go            → starts the program: passes the arguments and stamped version to internal/cli
+internal/cli/      → run, clean and version commands; exit codes; signal handling
+internal/config/   → load and validate freshtestdb.yaml, env vars and flags; project-name sanitizing
+internal/template/ → fingerprinting, advisory lock, build, rename, prune; migrate_cmd (migrate.go)
+internal/pgdb/     → Postgres helpers: create/copy/drop/exists/list; "who made this database" notes
+internal/testutil/ → helpers shared by tests: test server, sample project, leftover checks, fake child
+e2e/               → black-box tests that build and drive the real binary
+*_test.go          → unit and integration tests beside the code they test
+testdata/          → sample migrations and seed used by tests
+SPEC.md            → this file
 ```
-One `main` package for v1. Split it into packages only when a library API is actually built (v2).
+Laid out per Go's official module-layout guide (go.dev/doc/modules/layout): `main.go` at the root so `go install` keeps its path, the code in `internal/` so it can be refactored freely, black-box tests in `e2e/`. No `cmd/` (single command) and no `pkg/` (no public library yet). Decided 2026-12-16.
 
 ## Code Style
 - Format with `gofmt`, check with `go vet`. Errors are wrapped with context, using `%w`. No panics outside `main`.
@@ -187,7 +188,7 @@ func createCopy(ctx context.Context, conn *pgx.Conn, project, template string) (
 - **One database per parallel worker** (`--copies N`): v2. pytest-xdist and `go test -p` users will ask for it.
 - **Postgres protocol proxy:** v2. A lot of protocol work; the core has to be proven first.
 - **HTTP API or long-running service:** not needed when a command does the job.
-- **Importable Go library API:** v2. Split packages when someone needs it.
+- **Importable Go library API:** v2. The code is already split into packages under `internal/`; making one public means moving it out of `internal/`.
 - **Templates from sampled, anonymized production data:** v3, a project of its own.
 - **Starting Postgres for the user:** Docker Compose and CI services already do this.
 - **Windows support:** v2. v1 doesn't build on Windows: `processGone` uses `syscall.Kill`, which is Unix-only. A Windows version of that one function would make it build; signal handling would still need testing there.

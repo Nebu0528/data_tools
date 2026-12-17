@@ -1,4 +1,7 @@
-package main
+// Package config loads freshtestdb_pg's settings from four layers, each
+// overriding the one before: built-in defaults, freshtestdb.yaml in the
+// current folder, FRESHTESTDB_* environment variables, and flags.
+package config
 
 import (
 	"errors"
@@ -11,11 +14,12 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/pgdb"
 	"go.yaml.in/yaml/v3"
 )
 
-// config holds every setting for a run.
-type config struct {
+// Config holds every setting for a run.
+type Config struct {
 	Server     string   `yaml:"server"`      // Postgres server URL, e.g. postgres://user:pass@localhost:5432/postgres
 	Project    string   `yaml:"project"`     // used in database names; defaults to the current folder's name
 	Migrations string   `yaml:"migrations"`  // folder of *.sql files
@@ -25,14 +29,14 @@ type config struct {
 	Watch      []string `yaml:"watch"`       // glob patterns of files the migration tool reads
 }
 
-// loadConfig builds the settings in four layers, each overriding the one before:
+// Load builds the settings in four layers, each overriding the one before:
 // built-in defaults → freshtestdb.yaml in the current folder → FRESHTESTDB_* env vars → flags.
 // It returns the settings and the user's command (everything after "--").
 // The caller passes the flag set, so `clean` can add its own flags (--older-than, --templates)
 // and still share --server, --project, the yaml and env vars. forRun is false for clean:
 // it skips the run-only checks (a command, migrate_cmd rules).
-func loadConfig(fset *flag.FlagSet, args []string, forRun bool) (config, []string, error) {
-	cfg := config{Env: "DATABASE_URL"} // 1. defaults
+func Load(fset *flag.FlagSet, args []string, forRun bool) (Config, []string, error) {
+	cfg := Config{Env: "DATABASE_URL"} // 1. defaults
 
 	// One table drives both the env vars and the flags, so they can never drift apart.
 	settings := []struct {
@@ -97,11 +101,11 @@ var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // validate checks the merged settings and fills in the project name.
 // Error messages never include the server URL, because it may contain a password.
-func validate(cfg *config, command []string, forRun bool) error {
+func validate(cfg *Config, command []string, forRun bool) error {
 	if cfg.Server == "" {
 		return errors.New("no server: set server in freshtestdb.yaml, FRESHTESTDB_SERVER, or --server")
 	}
-	if _, err := withDatabase(cfg.Server, "check"); err != nil {
+	if _, err := pgdb.WithDatabase(cfg.Server, "check"); err != nil {
 		return err // "server must be a postgres:// URL"
 	}
 	if !envName.MatchString(cfg.Env) {
@@ -123,16 +127,16 @@ func validate(cfg *config, command []string, forRun bool) error {
 		dir, _ := os.Getwd()
 		cfg.Project = filepath.Base(dir)
 	}
-	cfg.Project = sanitizeProject(cfg.Project)
+	cfg.Project = SanitizeProject(cfg.Project)
 	return nil
 }
 
 var unsafeChars = regexp.MustCompile(`[^a-z0-9_]+`)
 
-// sanitizeProject turns any name into a safe identifier, e.g. "My-App.v2" → "my_app_v2".
+// SanitizeProject turns any name into a safe identifier, e.g. "My-App.v2" → "my_app_v2".
 // It's capped at 30 characters so the longest name we create
 // ("freshtestdb_<project>_tpl_<12-char hash>") stays within Postgres's 63-character limit.
-func sanitizeProject(name string) string {
+func SanitizeProject(name string) string {
 	p := unsafeChars.ReplaceAllString(strings.ToLower(name), "_")
 	if len(p) > 30 {
 		p = p[:30]
