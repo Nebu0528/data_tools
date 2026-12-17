@@ -89,8 +89,8 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
-// TestRunCleansUpOnSignal starts `freshtestdb_pg run -- sleep 30`, waits until the copy exists,
-// then sends a signal the way a terminal (Ctrl-C) or CI (SIGTERM) would.
+// TestRunCleansUpOnSignal starts `freshtestdb_pg run -- sleep 30`, waits until the command is
+// running, then sends a signal the way a terminal (Ctrl-C) or CI (SIGTERM) would.
 func TestRunCleansUpOnSignal(t *testing.T) {
 	server := testutil.TestServer(t)
 	bin := testutil.BuildBinary(t)
@@ -105,12 +105,15 @@ func TestRunCleansUpOnSignal(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			cmd := exec.Command(bin, "run", "--server", server, "--", "sleep", "30")
+			// The command writes a "ready" file once it runs, then becomes `sleep` (exec), so
+			// the test signals only after freshtestdb_pg is already forwarding signals.
+			ready := filepath.Join(t.TempDir(), "ready")
+			cmd := exec.Command(bin, "run", "--server", server, "--", "sh", "-c", "touch "+ready+"; exec sleep 30")
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // its own group, like a terminal job
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			waitForCopy(t, server)
+			waitForFile(t, ready)
 
 			target := cmd.Process.Pid
 			if c.toGroup {
@@ -127,16 +130,16 @@ func TestRunCleansUpOnSignal(t *testing.T) {
 	}
 }
 
-// waitForCopy polls until a copy database exists (the child is running), for up to 10 seconds.
-func waitForCopy(t *testing.T, server string) {
+// waitForFile polls until path exists, for up to 10 seconds.
+func waitForFile(t *testing.T, path string) {
 	t.Helper()
 	for range 200 {
-		if testutil.CountCopies(t, server, testutil.ProjectOfCwd()) > 0 {
+		if _, err := os.Stat(path); err == nil {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatal("copy database never appeared")
+	t.Fatalf("%s never appeared", path)
 }
 
 // The password must never appear in anything we print: not in errors, not in -h.
@@ -154,4 +157,32 @@ func TestNoPasswordInOutput(t *testing.T) {
 			t.Errorf("%s contains the password:\n%s", what, text)
 		}
 	}
+}
+
+// TestSignalDuringSetup sends SIGTERM while the template is still being built (a slow
+// migrate_cmd), before the user's command has started: freshtestdb_pg must still exit
+// 143 (not 130, the Ctrl-C code), never start the command, and leave nothing behind.
+func TestSignalDuringSetup(t *testing.T) {
+	server := testutil.TestServer(t)
+	bin := testutil.BuildBinary(t)
+	ready := filepath.Join(t.TempDir(), "ready")
+	started := filepath.Join(t.TempDir(), "command-started")
+
+	cmd := exec.Command(bin, "run", "--server", server,
+		"--migrate-cmd", "touch "+ready+"; sleep 30", // a migration tool that takes a long time
+		"--", "touch", started)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, ready) // the template build is in progress
+	cmd.Process.Signal(syscall.SIGTERM)
+	cmd.Wait()
+
+	if got := cmd.ProcessState.ExitCode(); got != 143 {
+		t.Errorf("exit code = %d, want 143", got)
+	}
+	if _, err := os.Stat(started); err == nil {
+		t.Error("the user's command ran even though setup was interrupted")
+	}
+	testutil.AssertNoCopiesLeft(t, server, testutil.ProjectOfCwd()) // includes the half-built template
 }
