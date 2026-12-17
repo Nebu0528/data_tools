@@ -1,4 +1,4 @@
-package main
+package template
 
 import (
 	"context"
@@ -8,17 +8,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-)
 
-// benchServer returns the Docker Postgres URL, or skips the benchmark if it isn't set.
-func benchServer(b *testing.B) string {
-	b.Helper()
-	s := os.Getenv("FRESHTESTDB_TEST_SERVER")
-	if s == "" {
-		b.Skip("FRESHTESTDB_TEST_SERVER not set")
-	}
-	return s
-}
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/config"
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/pgdb"
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/testutil"
+)
 
 // writeBenchProject generates a realistic-ish project in a temp folder:
 // 50 migrations (tables, foreign keys, indexes, an ALTER every 5th file) and a
@@ -69,44 +63,44 @@ func writeBenchProject(b *testing.B) (migrations, seed string) {
 // BenchmarkFromScratch measures what tests do today: create an empty database,
 // run every migration and the seed, then drop it.
 func BenchmarkFromScratch(b *testing.B) {
-	server := benchServer(b)
+	server := testutil.TestServer(b)
 	ctx := context.Background()
 	migrations, seed := writeBenchProject(b)
-	_, files, err := templateHash(config{Migrations: migrations, Seed: seed}) // reuse the same file listing and order
+	_, files, err := Hash(config.Config{Migrations: migrations, Seed: seed}) // reuse the same file listing and order
 	if err != nil {
 		b.Fatal(err)
 	}
 	for b.Loop() { // Go 1.24+: only the code inside the loop is timed
-		name := copyName("bench")
-		if err := createDatabase(ctx, server, name); err != nil {
+		name := "freshtestdb_bench_" + pgdb.RandHex()
+		if err := pgdb.CreateDatabase(ctx, server, name); err != nil {
 			b.Fatal(err)
 		}
 		if err := applyFiles(ctx, server, name, files, seed); err != nil {
 			b.Fatal(err)
 		}
-		dropDatabase(ctx, server, name)
+		pgdb.DropDatabase(ctx, server, name)
 	}
 }
 
 // BenchmarkCopyTemplate measures what freshtestdb_pg does on every run after the first:
 // copy the ready template, then drop the copy, using the same copyDatabase the tool runs.
 func BenchmarkCopyTemplate(b *testing.B) {
-	server := benchServer(b)
+	server := testutil.TestServer(b)
 	ctx := context.Background()
 	migrations, seed := writeBenchProject(b)
 
 	// Setup, not timed: build the template once, exactly like the first real run.
-	tpl, _, err := ensureTemplate(ctx, config{Server: server, Project: "bench", Migrations: migrations, Seed: seed})
+	tpl, _, err := Ensure(ctx, config.Config{Server: server, Project: "bench", Migrations: migrations, Seed: seed})
 	if err != nil {
 		b.Fatal(err)
 	}
-	b.Cleanup(func() { dropTemplate(ctx, server, tpl) })
+	b.Cleanup(func() { pgdb.DropTemplate(ctx, server, tpl) })
 
 	for b.Loop() {
-		name := copyName("bench")
-		if err := copyDatabase(ctx, server, tpl, name); err != nil {
+		name := "freshtestdb_bench_" + pgdb.RandHex()
+		if err := pgdb.CopyDatabase(ctx, server, tpl, name); err != nil {
 			b.Fatal(err)
 		}
-		dropDatabase(ctx, server, name)
+		pgdb.DropDatabase(ctx, server, name)
 	}
 }

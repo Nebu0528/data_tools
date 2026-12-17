@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"context"
@@ -6,6 +6,11 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/config"
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/pgdb"
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/template"
+	"github.com/Nebu0528/data_tools/freshtestdb_pg/internal/testutil"
 )
 
 // makeLeftover creates an empty database with a given creator note, as if a run had
@@ -13,19 +18,19 @@ import (
 func makeLeftover(t *testing.T, server, name, comment string) {
 	t.Helper()
 	ctx := context.Background()
-	if err := createDatabase(ctx, server, name); err != nil {
+	if err := pgdb.CreateDatabase(ctx, server, name); err != nil {
 		t.Fatal(err)
 	}
 	if comment != "" {
-		execOnServer(ctx, server, fmt.Sprintf("COMMENT ON DATABASE %q IS '%s'", name, comment))
+		pgdb.ExecOnServer(ctx, server, fmt.Sprintf("COMMENT ON DATABASE %q IS '%s'", name, comment))
 	}
-	t.Cleanup(func() { dropDatabase(ctx, server, name) })
+	t.Cleanup(func() { pgdb.DropDatabase(ctx, server, name) })
 }
 
 func TestClean(t *testing.T) {
-	server := testServer(t)
+	server := testutil.TestServer(t)
 	ctx := context.Background()
-	host := hostname() // the same fingerprint markCreated writes
+	host := pgdb.MachineFingerprint() // the same fingerprint markCreated writes
 	old := time.Now().Add(-2 * time.Hour).UnixMilli()
 
 	makeLeftover(t, server, "freshtestdb_cleantest_aaaaaaaa", fmt.Sprintf("freshtestdb copy %d %s %d", old, host, 999999))       // dead process here
@@ -34,7 +39,7 @@ func TestClean(t *testing.T) {
 	makeLeftover(t, server, "freshtestdb_cleantest_v2_dddddddd", "")                                                             // another project
 	makeLeftover(t, server, "cleantest_other_db", "")                                                                            // not ours at all
 
-	exists := func(name string) bool { ok, _ := databaseExists(ctx, server, name); return ok }
+	exists := func(name string) bool { ok, _ := pgdb.DatabaseExists(ctx, server, name); return ok }
 
 	// Default: only the provably dead one goes.
 	cleanCmd([]string{"--server", server, "--project", "cleantest"})
@@ -58,19 +63,19 @@ func TestClean(t *testing.T) {
 }
 
 func TestCleanTemplates(t *testing.T) {
-	server := testServer(t)
+	server := testutil.TestServer(t)
 	ctx := context.Background()
-	migrations, seed := writeProject(t)
-	tpl, _, err := ensureTemplate(ctx, config{Server: server, Project: "cleantpltest", Migrations: migrations, Seed: seed})
+	migrations, seed := testutil.WriteProject(t)
+	tpl, _, err := template.Ensure(ctx, config.Config{Server: server, Project: "cleantpltest", Migrations: migrations, Seed: seed})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cleanCmd([]string{"--server", server, "--project", "cleantpltest"})
-	if ok, _ := databaseExists(ctx, server, tpl); !ok {
+	if ok, _ := pgdb.DatabaseExists(ctx, server, tpl); !ok {
 		t.Error("template removed without --templates")
 	}
 	cleanCmd([]string{"--server", server, "--project", "cleantpltest", "--templates"})
-	if ok, _ := databaseExists(ctx, server, tpl); ok {
+	if ok, _ := pgdb.DatabaseExists(ctx, server, tpl); ok {
 		t.Error("--templates did not remove the template")
 	}
 }
